@@ -47,7 +47,7 @@ class ClockCommand : CommandExecutor, TabCompleter {
     }
 
     private fun handleTimer(sender: CommandSender, player: Player?, args: Array<out String>) {
-        if (args.size < 3) {
+        if (args.size < 2) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.usage.timer"))
             return
         }
@@ -63,25 +63,25 @@ class ClockCommand : CommandExecutor, TabCompleter {
             return
         }
 
-        val titleAndForce = parseTitleAndForce(args, 2)
-        if (titleAndForce == null) {
+        val titleAndScope = parseTitleAndScope(args, sender)
+        if (titleAndScope == null) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.usage.timer"))
             return
         }
 
-        val (title, forceBar) = titleAndForce
-        if (title.isBlank()) {
-            sender.sendMessage(LanguageManager.getMessage(player, "clock.title_required"))
-            return
-        }
+        val (title, scope) = titleAndScope
+        if (!validateCreation(sender, player, scope)) return
 
         val durationLabel = formatDurationLabel(args[1])
         val created = ClockManager.createTimer(
             title = title,
             durationMillis = durationMillis,
             durationLabel = durationLabel,
-            forceBar = forceBar,
-            setterName = sender.name
+            forceBar = false,
+            setterName = sender.name,
+            setterId = player?.uniqueId,
+            scope = scope,
+            worldKey = player?.world?.key?.toString()
         )
         if (created == null) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.title_conflict", "title" to title))
@@ -89,12 +89,12 @@ class ClockCommand : CommandExecutor, TabCompleter {
         }
 
         sender.sendMessage(
-            LanguageManager.getMessage(player, "clock.set_success", "id" to created.id)
+            LanguageManager.getMessage(player, "clock.set_success", "id" to created.id, "scope" to ClockManager.scopePlaceholder(created.scope))
         )
     }
 
     private fun handleAlarm(sender: CommandSender, player: Player?, args: Array<out String>) {
-        if (args.size < 3) {
+        if (args.size < 2) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.usage.alarm"))
             return
         }
@@ -112,17 +112,14 @@ class ClockCommand : CommandExecutor, TabCompleter {
             return
         }
 
-        val titleAndForce = parseTitleAndForce(args, 2)
-        if (titleAndForce == null) {
+        val titleAndScope = parseTitleAndScope(args, sender)
+        if (titleAndScope == null) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.usage.alarm"))
             return
         }
 
-        val (title, forceBar) = titleAndForce
-        if (title.isBlank()) {
-            sender.sendMessage(LanguageManager.getMessage(player, "clock.title_required"))
-            return
-        }
+        val (title, scope) = titleAndScope
+        if (!validateCreation(sender, player, scope)) return
 
         val triggerMillis = target.atZone(serverZoneId).toInstant().toEpochMilli()
         val alarmLabel = ClockManager.formatAlarmLabelFromEpochMillis(triggerMillis)
@@ -130,8 +127,11 @@ class ClockCommand : CommandExecutor, TabCompleter {
             title = title,
             triggerEpochMillis = triggerMillis,
             alarmLabel = alarmLabel,
-            forceBar = forceBar,
-            setterName = sender.name
+            forceBar = false,
+            setterName = sender.name,
+            setterId = player?.uniqueId,
+            scope = scope,
+            worldKey = player?.world?.key?.toString()
         )
         if (created == null) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.title_conflict", "title" to title))
@@ -139,12 +139,12 @@ class ClockCommand : CommandExecutor, TabCompleter {
         }
 
         sender.sendMessage(
-            LanguageManager.getMessage(player, "clock.set_success", "id" to created.id)
+            LanguageManager.getMessage(player, "clock.set_success", "id" to created.id, "scope" to ClockManager.scopePlaceholder(created.scope))
         )
     }
 
     private fun handleList(sender: CommandSender, player: Player?) {
-        val clocks = ClockManager.getActiveClocks()
+        val clocks = visibleClocks(sender)
         if (clocks.isEmpty()) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.list_empty"))
             return
@@ -157,7 +157,7 @@ class ClockCommand : CommandExecutor, TabCompleter {
                 ClockManager.ClockType.ALARM -> LanguageManager.getRawString(player, "clock.type.alarm")
             }
             val remaining = formatRemaining(ClockManager.getRemainingMillis(clock))
-            val force = if (clock.forceBar) "true" else "false"
+            val scope = ClockManager.scopePlaceholder(clock.scope)
             sender.sendMessage(
                 LanguageManager.getMessageWithoutPrefix(
                     player,
@@ -165,34 +165,47 @@ class ClockCommand : CommandExecutor, TabCompleter {
                     "id" to clock.id,
                     "type" to typeLabel,
                     "arg" to clock.argLabel,
-                    "title" to clock.title,
+                    "title" to clock.title.ifBlank { LanguageManager.getRawString(player, "clock.untitled") },
                     "remaining" to remaining,
-                    "force" to force
+                    "scope" to scope
                 )
             )
         }
     }
 
     private fun handleCancel(sender: CommandSender, player: Player?, args: Array<out String>) {
-        if (args.size < 2) {
-            sender.sendMessage(LanguageManager.getMessage(player, "clock.usage.cancel"))
-            return
-        }
-
         val targetTitle = args.drop(1).joinToString(" ").trim()
-        if (targetTitle.isEmpty()) {
-            sender.sendMessage(LanguageManager.getMessage(player, "clock.usage.cancel"))
+        if (targetTitle.isEmpty() && ownedClocks(sender).size != 1) {
+            val key = if (ownedClocks(sender).isEmpty()) "clock.cancel_none_owned" else "clock.cancel_title_required"
+            sender.sendMessage(LanguageManager.getMessage(player, key))
             return
         }
-
-        val canceled = ClockManager.cancelByTitle(targetTitle)
+        val target = findCancelTarget(sender, targetTitle)
+        val canceled = target?.let { ClockManager.cancel(it.id) }
         if (canceled == null) {
             sender.sendMessage(LanguageManager.getMessage(player, "clock.cancel_not_found", "title" to targetTitle))
             return
         }
 
-        sender.sendMessage(LanguageManager.getMessage(player, "clock.cancel_success", "title" to canceled.title))
+        val canceledLabel = canceled.title.ifBlank { "#${canceled.id}" }
+        sender.sendMessage(LanguageManager.getMessage(player, "clock.cancel_success", "title" to canceledLabel, "scope" to ClockManager.scopePlaceholder(canceled.scope)))
     }
+
+    private fun ownedClocks(sender: CommandSender): List<ClockManager.ActiveClock> =
+        ClockManager.getActiveClocks().filter { ClockManager.isOwner(it, (sender as? Player)?.uniqueId, sender.name) }
+
+    private fun cancelCandidates(sender: CommandSender): List<ClockManager.ActiveClock> =
+        ClockManager.getActiveClocks().filter { canManage(sender, it) }
+
+    private fun findCancelTarget(sender: CommandSender, title: String): ClockManager.ActiveClock? =
+        if (title.isBlank()) ownedClocks(sender).singleOrNull()
+        else cancelCandidates(sender).firstOrNull {
+            if (title.startsWith("#")) it.id.equals(title.drop(1), ignoreCase = true)
+            else it.title.equals(title, ignoreCase = true)
+        }
+
+    private fun cancelCompletion(clock: ClockManager.ActiveClock): String =
+        if (clock.title.isBlank() || clock.title.startsWith("#")) "#${clock.id}" else clock.title
 
     private fun parseDurationMillis(raw: String): Long? {
         val match = durationRegex.matchEntire(raw.trim()) ?: return null
@@ -235,43 +248,55 @@ class ClockCommand : CommandExecutor, TabCompleter {
         return runCatching { LocalTime.of(hour, minute) }.getOrNull()
     }
 
-    private fun parseTitleAndForce(args: Array<out String>, startIndex: Int): Pair<String, Boolean>? {
-        if (args.size <= startIndex) {
-            return null
+    private fun parseTitleAndScope(args: Array<out String>, sender: CommandSender): Pair<String, ClockManager.Scope>? {
+        val tokens = args.drop(2)
+        var title = ""
+        var scope = if (sender.isOp) ClockManager.Scope.GLOBAL else ClockManager.Scope.LOCAL
+        var hasTitle = false
+        var hasScope = false
+        var index = 0
+        while (index < tokens.size) {
+            when (tokens[index]) {
+                "-t" -> {
+                    if (hasTitle) return null
+                    hasTitle = true
+                    val start = ++index
+                    while (index < tokens.size && tokens[index] != "-t" && tokens[index] != "-s") index++
+                    title = tokens.subList(start, index).joinToString(" ").trim().take(64)
+                    if (title.isBlank()) return null
+                }
+                "-s" -> {
+                    if (hasScope || index + 1 >= tokens.size) return null
+                    hasScope = true
+                    scope = runCatching { ClockManager.Scope.valueOf(tokens[index + 1].uppercase(java.util.Locale.ROOT)) }.getOrNull() ?: return null
+                    index += 2
+                }
+                else -> return null
+            }
         }
-
-        val titleTokens = args.drop(startIndex).toMutableList()
-        var forceBar = false
-
-        val lastToken = titleTokens.lastOrNull()
-        val parsedBoolean = if (titleTokens.size >= 2) {
-            lastToken?.let { parseBooleanLiteral(it) }
-        } else {
-            null
-        }
-        if (parsedBoolean != null) {
-            forceBar = parsedBoolean
-            titleTokens.removeAt(titleTokens.lastIndex)
-        }
-
-        if (titleTokens.isEmpty()) {
-            return null
-        }
-
-        val title = titleTokens.joinToString(" ").trim().take(64)
-        if (title.isEmpty()) {
-            return null
-        }
-        return Pair(title, forceBar)
+        return title to scope
     }
 
-    private fun parseBooleanLiteral(raw: String): Boolean? {
-        return when (raw.lowercase()) {
-            "true" -> true
-            "false" -> false
-            else -> null
+    private fun validateCreation(sender: CommandSender, player: Player?, scope: ClockManager.Scope): Boolean {
+        val allowed = when (scope) {
+            ClockManager.Scope.LOCAL -> player != null
+            ClockManager.Scope.WORLD -> player != null && ClockScopePolicy.canUseWorld(player)
+            ClockManager.Scope.GLOBAL -> sender.isOp
         }
+        val error = when {
+            !allowed -> "clock.scope_denied"
+            ClockManager.hasReachedLimit(player?.uniqueId, sender.name) -> "clock.limit_reached"
+            else -> return true
+        }
+        sender.sendMessage(LanguageManager.getMessage(player, error))
+        return false
     }
+
+    private fun canManage(sender: CommandSender, clock: ClockManager.ActiveClock): Boolean =
+        sender.isOp || ClockManager.isOwner(clock, (sender as? Player)?.uniqueId, sender.name)
+
+    private fun visibleClocks(sender: CommandSender): List<ClockManager.ActiveClock> =
+        ClockManager.getActiveClocks().filter { sender.isOp || (sender is Player && (ClockManager.isVisibleTo(sender, it) || ClockManager.isOwner(it, sender.uniqueId, sender.name))) }
 
     private fun hasPermission(sender: CommandSender): Boolean {
         return sender.hasPermission("cc-system.clock.set") ||
@@ -312,7 +337,7 @@ class ClockCommand : CommandExecutor, TabCompleter {
             return when (sub) {
                 "timer" -> listOf("10s", "5m", "30m", "1h").filter { it.startsWith(args[1], ignoreCase = true) }
                 "alarm" -> listOf("07:00", "12:00", "21:30").filter { it.startsWith(args[1], ignoreCase = true) }
-                "cancel" -> ClockManager.getActiveClocks().map { it.title }.distinct().filter {
+                "cancel" -> cancelCandidates(sender).map { cancelCompletion(it) }.distinct().filter {
                     it.startsWith(args[1], ignoreCase = true)
                 }
 
@@ -321,15 +346,25 @@ class ClockCommand : CommandExecutor, TabCompleter {
         }
 
         if (sub == "cancel" && args.size >= 3) {
-            val input = args.drop(1).joinToString(" ").trim().lowercase()
-            return ClockManager.getActiveClocks().map { it.title }.distinct().filter {
-                it.lowercase().startsWith(input)
-            }
+            val input = args.drop(1).joinToString(" ")
+            val consumed = args.drop(1).dropLast(1).joinToString(" ").length + 1
+            return cancelCandidates(sender).map { cancelCompletion(it) }.distinct()
+                .filter { it.startsWith(input, ignoreCase = true) }
+                .map { it.drop(consumed) }
         }
 
-        if (sub == "timer" || sub == "alarm") {
-            if (args.size >= 3 && parseBooleanLiteral(args.last()) == null) {
-                return listOf("true", "false").filter { it.startsWith(args.last(), ignoreCase = true) }
+        if ((sub == "timer" || sub == "alarm") && args.size >= 3) {
+            if (args[args.lastIndex - 1] == "-s" && args.drop(2).count { it == "-s" } == 1) {
+                val scopes = mutableListOf<String>()
+                if (sender is Player) scopes.add("local")
+                if (sender is Player && ClockScopePolicy.canUseWorld(sender)) scopes.add("world")
+                if (sender.isOp) scopes.add("global")
+                return scopes.filter { it.startsWith(args.last(), ignoreCase = true) }
+            }
+            val previous = args.drop(2).dropLast(1)
+            val insideTitle = previous.lastIndexOf("-t") > previous.lastIndexOf("-s")
+            if (args.last().startsWith("-") || (args.last().isEmpty() && !insideTitle)) {
+                return listOf("-t", "-s").filter { it !in previous && it.startsWith(args.last()) }
             }
         }
 
