@@ -26,6 +26,17 @@ object ClockManager {
         ALARM
     }
 
+    enum class Scope { LOCAL, WORLD, GLOBAL }
+
+    fun scopeLabel(scope: Scope): String = when (scope) {
+        Scope.LOCAL -> "§6[§3ローカル§6]§r"
+        Scope.WORLD -> "§6[§bワールド§6]§r"
+        Scope.GLOBAL -> "§6[§c全体§6]§r"
+    }
+
+    // Chat localization uses the ampersand serializer; Bukkit boss bars use section codes.
+    fun scopePlaceholder(scope: Scope): String = scopeLabel(scope).replace('§', '&')
+
     data class ActiveClock(
         val id: String,
         val type: ClockType,
@@ -34,7 +45,10 @@ object ClockManager {
         val startEpochMillis: Long,
         val triggerEpochMillis: Long,
         val forceBar: Boolean,
-        val setterName: String
+        val setterName: String,
+        val setterId: UUID? = null,
+        val scope: Scope = Scope.GLOBAL,
+        val worldKey: String? = null
     )
 
     const val PLAYER_DATA_CLOCK_BAR = "clock_bar"
@@ -74,9 +88,6 @@ object ClockManager {
                 }.getOrNull() ?: continue
 
                 val title = config.getString("$path.title")?.trim().orEmpty()
-                if (title.isEmpty()) {
-                    continue
-                }
 
                 val argLabel = config.getString("$path.arg_label")?.trim().orEmpty()
                 val startEpochMillis = config.getLong("$path.start_epoch_millis", -1L)
@@ -96,7 +107,10 @@ object ClockManager {
                     startEpochMillis = startEpochMillis,
                     triggerEpochMillis = triggerEpochMillis,
                     forceBar = forceBar,
-                    setterName = setterName
+                    setterName = setterName,
+                    setterId = config.getString("$path.setter_id")?.let { runCatching { UUID.fromString(it) }.getOrNull() },
+                    scope = runCatching { Scope.valueOf(config.getString("$path.scope") ?: "GLOBAL") }.getOrDefault(Scope.LOCAL),
+                    worldKey = config.getString("$path.world_key")
                 )
 
                 if (clock.triggerEpochMillis <= now) {
@@ -140,9 +154,12 @@ object ClockManager {
         durationMillis: Long,
         durationLabel: String,
         forceBar: Boolean,
-        setterName: String
+        setterName: String,
+        setterId: UUID? = null,
+        scope: Scope = Scope.GLOBAL,
+        worldKey: String? = null
     ): ActiveClock? {
-        if (hasTitleConflict(title)) {
+        if (hasTitleConflict(title) || hasReachedLimit(setterId, setterName)) {
             return null
         }
         val now = System.currentTimeMillis()
@@ -154,7 +171,10 @@ object ClockManager {
             startEpochMillis = now,
             triggerEpochMillis = now + durationMillis,
             forceBar = forceBar,
-            setterName = setterName
+            setterName = setterName,
+            setterId = setterId,
+            scope = scope,
+            worldKey = worldKey
         )
         activeClocks[clock.id] = clock
         saveAll()
@@ -167,9 +187,12 @@ object ClockManager {
         triggerEpochMillis: Long,
         alarmLabel: String,
         forceBar: Boolean,
-        setterName: String
+        setterName: String,
+        setterId: UUID? = null,
+        scope: Scope = Scope.GLOBAL,
+        worldKey: String? = null
     ): ActiveClock? {
-        if (hasTitleConflict(title)) {
+        if (hasTitleConflict(title) || hasReachedLimit(setterId, setterName)) {
             return null
         }
         val now = System.currentTimeMillis()
@@ -181,7 +204,10 @@ object ClockManager {
             startEpochMillis = now,
             triggerEpochMillis = triggerEpochMillis,
             forceBar = forceBar,
-            setterName = setterName
+            setterName = setterName,
+            setterId = setterId,
+            scope = scope,
+            worldKey = worldKey
         )
         activeClocks[clock.id] = clock
         saveAll()
@@ -189,8 +215,20 @@ object ClockManager {
         return clock
     }
 
+    fun isOwner(clock: ActiveClock, setterId: UUID?, setterName: String): Boolean =
+        if (clock.setterId != null) clock.setterId == setterId else clock.setterName.equals(setterName, true)
+
+    fun hasReachedLimit(setterId: UUID?, setterName: String): Boolean =
+        activeClocks.values.count { isOwner(it, setterId, setterName) && getRemainingMillis(it) > 0L } >= 2
+
+    fun isVisibleTo(player: Player, clock: ActiveClock): Boolean = when (clock.scope) {
+        Scope.LOCAL -> isOwner(clock, player.uniqueId, player.name)
+        Scope.WORLD -> player.world.key.toString() == clock.worldKey
+        Scope.GLOBAL -> true
+    }
+
     fun hasTitleConflict(title: String): Boolean {
-        return findByTitle(title) != null
+        return title.isNotBlank() && findByTitle(title) != null
     }
 
     fun cancel(id: String): ActiveClock? {
@@ -278,7 +316,7 @@ object ClockManager {
         val remainingMillis = (clock.triggerEpochMillis - now).coerceAtLeast(0L)
         val progress = (remainingMillis.toDouble() / totalMillis.toDouble()).coerceIn(0.0, 1.0)
 
-        val viewers = Bukkit.getOnlinePlayers().filter { shouldShowBarToPlayer(it, clock.forceBar) }
+        val viewers = Bukkit.getOnlinePlayers().filter { isVisibleTo(it, clock) && shouldShowBarToPlayer(it, clock.forceBar) }
         val viewerIds = viewers.mapTo(mutableSetOf()) { it.uniqueId }
         val bars = bossBarsByClock.getOrPut(clock.id) { mutableMapOf() }
 
@@ -341,7 +379,7 @@ object ClockManager {
         return if (clock.type == ClockType.TIMER) {
             val remainingLabel = formatDurationForPlayer(player, remainingMillis, includeSeconds = true)
             val remainingWord = if (isEnglish(player)) "remaining" else "残り"
-            "${clock.title} §7$remainingWord §a$remainingLabel".take(64)
+            "${bossBarPrefix(clock)}§7$remainingWord §a$remainingLabel".take(64)
         } else {
             val alarmTime = formatAlarmTimeForPlayer(clock.triggerEpochMillis, player)
             val afterLabel = formatDurationForPlayer(player, remainingMillis, includeSeconds = false)
@@ -350,9 +388,12 @@ object ClockManager {
             } else {
                 "${afterLabel}後"
             }
-            "${clock.title} §7$alarmTime ($afterPhrase)".take(64)
+            "${bossBarPrefix(clock)}§7$alarmTime ($afterPhrase)".take(64)
         }
     }
+
+    internal fun bossBarPrefix(clock: ActiveClock): String =
+        "${scopeLabel(clock.scope)} " + if (clock.title.isBlank()) "" else "${clock.title} "
 
     private fun removeBossBars(id: String) {
         bossBarsByClock.remove(id)?.values?.forEach { it.removeAll() }
@@ -374,16 +415,20 @@ object ClockManager {
             config.set("$path.trigger_epoch_millis", clock.triggerEpochMillis)
             config.set("$path.force_bar", clock.forceBar)
             config.set("$path.setter_name", clock.setterName)
+            config.set("$path.setter_id", clock.setterId?.toString())
+            config.set("$path.scope", clock.scope.name)
+            config.set("$path.world_key", clock.worldKey)
         }
         config.save(dataFile)
     }
 
     private fun notifyClockStarted(clock: ActiveClock) {
-        for (player in Bukkit.getOnlinePlayers()) {
+        for (player in Bukkit.getOnlinePlayers().filter { isVisibleTo(it, clock) }) {
             val message = when (clock.type) {
                 ClockType.TIMER -> LanguageManager.getMessage(
                     player,
-                    "clock.timer.started",
+                    if (clock.title.isBlank()) "clock.timer.started_untitled" else "clock.timer.started",
+                    "scope" to scopePlaceholder(clock.scope),
                     "duration" to clock.argLabel,
                     "title" to clock.title,
                     "id" to clock.id
@@ -391,7 +436,8 @@ object ClockManager {
 
                 ClockType.ALARM -> LanguageManager.getMessage(
                     player,
-                    "clock.alarm.started",
+                    if (clock.title.isBlank()) "clock.alarm.started_untitled" else "clock.alarm.started",
+                    "scope" to scopePlaceholder(clock.scope),
                     "time" to clock.argLabel,
                     "title" to clock.title,
                     "id" to clock.id
@@ -402,11 +448,12 @@ object ClockManager {
     }
 
     private fun notifyClockCompleted(clock: ActiveClock) {
-        for (player in Bukkit.getOnlinePlayers()) {
+        for (player in Bukkit.getOnlinePlayers().filter { isVisibleTo(it, clock) }) {
             val message = when (clock.type) {
                 ClockType.TIMER -> LanguageManager.getMessage(
                     player,
-                    "clock.timer.completed",
+                    if (clock.title.isBlank()) "clock.timer.completed_untitled" else "clock.timer.completed",
+                    "scope" to scopePlaceholder(clock.scope),
                     "duration" to clock.argLabel,
                     "title" to clock.title,
                     "id" to clock.id
@@ -414,7 +461,8 @@ object ClockManager {
 
                 ClockType.ALARM -> LanguageManager.getMessage(
                     player,
-                    "clock.alarm.completed",
+                    if (clock.title.isBlank()) "clock.alarm.completed_untitled" else "clock.alarm.completed",
+                    "scope" to scopePlaceholder(clock.scope),
                     "time" to clock.argLabel,
                     "title" to clock.title,
                     "id" to clock.id

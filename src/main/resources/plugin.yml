@@ -242,7 +242,7 @@ permissions:
 
   cc-system.clock.set:
     description: /clock コマンド使用権限
-    default: op
+    default: true
 
   cc-system.input-macro.player:
     description: input_macroコマンドの player モード利用権限
